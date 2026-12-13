@@ -69,7 +69,7 @@ struct ScanView: View {
             if session.floorY == nil {
                 Text("尚未設定地板")
             } else {
-                Text("照片 \(session.photoCount) 張 · 覆蓋 \(Int(session.coveragePercent))%")
+                Text("\(session.autoCapture ? "● 連續掃描中" : "Ⅱ 已暫停") · 照片 \(session.photoCount) 張 · 覆蓋 \(Int(session.coveragePercent))%")
             }
             if let hint = session.hint {
                 Text(hint).foregroundStyle(.orange)
@@ -85,52 +85,61 @@ struct ScanView: View {
     private var controls: some View {
         if session.floorY == nil {
             VStack(spacing: 10) {
-                Button {
-                    session.setFloorFromCenter()
-                } label: {
-                    Label("設定地板", systemImage: "square.dashed")
-                        .font(.headline)
-                        .padding(.horizontal, 28).padding(.vertical, 14)
-                        .background(.blue, in: Capsule())
-                        .foregroundStyle(.white)
+                HStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    Text("鏡頭朝下對著地板，自動偵測中…")
                 }
-                Button("取消") { dismiss() }
-                    .foregroundStyle(.white)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.black.opacity(0.6), in: Capsule())
+
+                HStack(spacing: 24) {
+                    Button("手動設定地板") { session.setFloorFromCenter() }
+                    Button("取消") { dismiss() }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.white)
             }
         } else {
             HStack(alignment: .center) {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Button {
-                        session.autoCapture.toggle()
+                        session.capture(manual: true)
                     } label: {
                         VStack(spacing: 2) {
-                            Image(systemName: session.autoCapture ? "bolt.circle.fill" : "bolt.slash.circle")
+                            Image(systemName: "camera.circle")
                                 .font(.title2)
-                            Text(session.autoCapture ? "自動拍照：開" : "自動拍照：關")
-                                .font(.caption2)
+                            Text("手動補拍").font(.caption2)
                         }
-                        .foregroundStyle(session.autoCapture ? Color.yellow : Color.white)
                     }
-                    if session.photoCount == 0 {
-                        Button("重設地板") { session.setFloorFromCenter() }
-                            .font(.caption)
-                            .foregroundStyle(.white)
-                    }
+                    .disabled(session.isCapturing)
+                    Button("重設地板") { session.setFloorFromCenter() }
+                        .font(.caption)
                 }
+                .foregroundStyle(.white)
                 .frame(width: 100)
 
                 Spacer()
 
+                // 主按鈕：連續掃描 暫停 / 繼續
                 Button {
-                    session.capture(manual: true)
+                    session.autoCapture.toggle()
                 } label: {
                     ZStack {
-                        Circle().fill(.white).frame(width: 72, height: 72)
-                        Circle().stroke(.white, lineWidth: 4).frame(width: 84, height: 84)
-                        if session.isCapturing { ProgressView() }
+                        Circle()
+                            .fill(session.autoCapture ? Color.red : Color.white)
+                            .frame(width: 76, height: 76)
+                        Circle().stroke(.white, lineWidth: 4).frame(width: 88, height: 88)
+                        VStack(spacing: 2) {
+                            Image(systemName: session.autoCapture ? "pause.fill" : "play.fill")
+                                .font(.title2)
+                            Text(session.autoCapture ? "暫停" : "繼續")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(session.autoCapture ? Color.white : Color.black)
                     }
                 }
-                .disabled(session.isCapturing)
 
                 Spacer()
 

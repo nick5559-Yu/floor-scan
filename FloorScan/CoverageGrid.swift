@@ -28,6 +28,36 @@ final class CoverageGrid {
         covered.removeAll()
     }
 
+    /// 地板高度改變時，以已存照片重新計算覆蓋範圍
+    func rebuildCovered(from photos: [PhotoRecord], floorY: Float) {
+        covered.removeAll()
+        for p in photos {
+            let size = SIMD2<Float>(Float(p.width), Float(p.height))
+            if case .success(let fp) = Geo.footprint(K: p.K, T: p.T, imageSize: size, floorY: floorY) {
+                markCovered(fp.corners)
+            }
+        }
+    }
+
+    func key(x: Float, z: Float) -> CellKey {
+        CellKey(i: Int((x / cellSize).rounded(.down)), j: Int((z / cellSize).rounded(.down)))
+    }
+
+    func center(of c: CellKey) -> SIMD2<Float> {
+        SIMD2<Float>((Float(c.i) + 0.5) * cellSize, (Float(c.j) + 0.5) * cellSize)
+    }
+
+    /// 直接加入一批已掃到的格子（來自 LiDAR 深度），回傳新增數
+    @discardableResult
+    func addScanned(_ cells: Set<CellKey>) -> Int {
+        var added = 0
+        for c in cells where !scanned.contains(c) {
+            scanned.insert(c)
+            added += 1
+        }
+        return added
+    }
+
     /// 中心點落在多邊形內的格子
     func cells(in poly: [SIMD2<Float>]) -> [CellKey] {
         guard poly.count >= 3 else { return [] }

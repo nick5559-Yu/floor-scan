@@ -51,6 +51,9 @@ final class ScanSession: NSObject, ObservableObject {
     private var prevPos: SIMD3<Float>?
     private var prevFwd: SIMD3<Float>?
     private var toastToken = 0
+    private var floorCandidates: [Float] = []
+    private var lastFloorCheck: TimeInterval = 0
+    private var lastDepth: TimeInterval = 0
 
     init(project: ProjectHandle) {
         self.project = project
@@ -77,6 +80,10 @@ final class ScanSession: NSObject, ObservableObject {
         let config = ARWorldTrackingConfiguration()
         config.planeDetection = [.horizontal]
         if hasLiDAR { config.sceneReconstruction = .mesh }
+        // LiDAR 深度：用來即時找出「看得到、但還沒拍清楚」的地板
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
         if let format = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
             config.videoFormat = format
         }
@@ -92,26 +99,55 @@ final class ScanSession: NSObject, ObservableObject {
     // MARK: - 地板
 
     func setFloorFromCenter() {
-        guard let arView else { return }
-        guard photoCount == 0 else {
-            showToast("已有照片，無法更改地板高度")
+        guard let y = raycastFloorAtCenter() else {
+            showToast("找不到地板，請對準地板並緩慢移動後再試")
             return
         }
+        setFloor(y: y, auto: false)
+    }
+
+    private func raycastFloorAtCenter() -> Float? {
+        guard let arView else { return nil }
         let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-        if let hit = arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal).first {
-            setFloor(y: hit.worldTransform.columns.3.y, auto: false)
-        } else {
-            showToast("找不到地板，請對準地板並緩慢移動後再試")
-        }
+        return arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal)
+            .first?.worldTransform.columns.3.y
     }
 
     private func setFloor(y: Float, auto: Bool) {
         floorY = y
         project.model.floorY = y
         project.save()
+        // 照片的投影範圍由地板高度決定，所以重新計算；已掃描區域由 LiDAR 重新累積
         grid.reset()
+        grid.rebuildCovered(from: project.model.photos, floorY: y)
+        floorCandidates.removeAll()
         overlayDirty = true
-        showToast(auto ? "已自動偵測地板（可按「重設地板」修正）" : "地板已設定，開始拍攝")
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showToast(auto ? "已自動偵測地板，開始連續掃描" : "地板已設定，開始連續掃描")
+    }
+
+    /// 鏡頭朝下、追蹤正常時，連續 3 次偵測到同一高度的地板就自動設定
+    private func autoDetectFloor(camera: ARCamera) {
+        guard case .normal = camera.trackingState else { return }
+        let T = camera.transform
+        let tilt = acos(max(-1, min(1, T.columns.2.y))) * 180 / Float.pi
+        guard tilt < Geo.maxTilt, let y = raycastFloorAtCenter() else {
+            floorCandidates.removeAll()
+            return
+        }
+        let height = T.columns.3.y - y
+        guard height > 0.4, height < 2.2 else {
+            floorCandidates.removeAll()
+            return
+        }
+        if let first = floorCandidates.first, abs(first - y) > 0.03 {
+            floorCandidates.removeAll()
+        }
+        floorCandidates.append(y)
+        if floorCandidates.count >= 3 {
+            let avg = floorCandidates.reduce(0, +) / Float(floorCandidates.count)
+            setFloor(y: avg, auto: true)
+        }
     }
 
     // MARK: - 拍照
@@ -149,7 +185,7 @@ final class ScanSession: NSObject, ObservableObject {
             savePhoto(frame: frame, footprint: fp)
             overlayDirty = true
             UIImpactFeedbackGenerator(style: manual ? .medium : .light).impactOccurred()
-            showToast("已拍第 \(photoCount) 張（新增 \(newCells) 格）")
+            if manual { showToast("已拍第 \(photoCount) 張（新增 \(newCells) 格）") }
         }
     }
 
@@ -196,6 +232,10 @@ final class ScanSession: NSObject, ObservableObject {
             lastPlanes = now
             updatePlanes(frame.anchors)
         }
+        if now - lastDepth > 0.3, let depth = frame.sceneDepth {
+            lastDepth = now
+            markScannedFromDepth(depth, camera: frame.camera)
+        }
         if overlayDirty && now - lastOverlay > 0.5 {
             lastOverlay = now
             overlayDirty = false
@@ -205,19 +245,112 @@ final class ScanSession: NSObject, ObservableObject {
         if now - lastMap > 0.25 {
             lastMap = now
             map.camera = SIMD2<Float>(pos.x, pos.z)
-            let h = SIMD2<Float>(fwd.x, fwd.z)
-            map.heading = simd_length(h) > 0.05 ? simd_normalize(h) : nil
+            map.heading = Self.phoneTopDirection(T)
         }
 
         guard floorY != nil else {
-            hint = "將畫面中央十字對準地板，按「設定地板」"
+            hint = "鏡頭朝下對著地板，正在自動偵測地板…"
+            if now - lastFloorCheck > 0.3 {
+                lastFloorCheck = now
+                autoDetectFloor(camera: frame.camera)
+            }
             return
         }
-        guard autoCapture, now - lastAuto > 0.4 else { return }
+        guard autoCapture else {
+            hint = "已暫停，按「繼續」恢復連續掃描"
+            return
+        }
+        guard now - lastAuto > 0.4 else { return }
         lastAuto = now
         evaluateAuto(frame: frame, pos: pos, fwd: fwd)
         prevPos = pos
         prevFwd = fwd
+    }
+
+    /// 直拿手機時，手機頂端在地板上指向的方向（ARKit 相機座標的 -x）
+    private static func phoneTopDirection(_ T: simd_float4x4) -> SIMD2<Float>? {
+        let v = SIMD2<Float>(-T.columns.0.x, -T.columns.0.z)
+        return simd_length(v) > 0.1 ? simd_normalize(v) : nil
+    }
+
+    /// 直拿手機時，螢幕右側在地板上指向的方向（ARKit 相機座標的 +y）
+    private static func phoneRightDirection(_ T: simd_float4x4) -> SIMD2<Float>? {
+        let v = SIMD2<Float>(T.columns.1.x, T.columns.1.z)
+        return simd_length(v) > 0.1 ? simd_normalize(v) : nil
+    }
+
+    /// 用 LiDAR 深度把鏡頭目前看得到的地板標記為「已掃到」，沒拍清楚的就會顯示紅色
+    private func markScannedFromDepth(_ depth: ARDepthData, camera: ARCamera) {
+        guard let floorY, case .normal = camera.trackingState else { return }
+        let depthMap = depth.depthMap
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return }
+        let w = CVPixelBufferGetWidth(depthMap)
+        let h = CVPixelBufferGetHeight(depthMap)
+        let rowBytes = CVPixelBufferGetBytesPerRow(depthMap)
+
+        var confBase: UnsafeMutableRawPointer?
+        var confRowBytes = 0
+        let confMap = depth.confidenceMap
+        if let confMap {
+            CVPixelBufferLockBaseAddress(confMap, .readOnly)
+            confBase = CVPixelBufferGetBaseAddress(confMap)
+            confRowBytes = CVPixelBufferGetBytesPerRow(confMap)
+        }
+        defer { if let confMap { CVPixelBufferUnlockBaseAddress(confMap, .readOnly) } }
+
+        let K = camera.intrinsics
+        let T = camera.transform
+        let sx = Float(camera.imageResolution.width) / Float(w)
+        let sy = Float(camera.imageResolution.height) / Float(h)
+        let fx = K[0][0], fy = K[1][1], cx = K[2][0], cy = K[2][1]
+
+        var cells = Set<CellKey>()
+        let step = 6
+        for v in stride(from: step / 2, to: h, by: step) {
+            let row = base.advanced(by: v * rowBytes).assumingMemoryBound(to: Float32.self)
+            let confRow = confBase?.advanced(by: v * confRowBytes).assumingMemoryBound(to: UInt8.self)
+            for u in stride(from: step / 2, to: w, by: step) {
+                let d = row[u]
+                guard d > 0.2, d < 4.0 else { continue }
+                if let confRow, confRow[u] < 1 { continue } // 只用中、高信心的點
+                let px = (Float(u) + 0.5) * sx
+                let py = (Float(v) + 0.5) * sy
+                let local = SIMD4<Float>((px - cx) / fx * d, -(py - cy) / fy * d, -d, 1)
+                let world = T * local
+                guard abs(world.y - floorY) < 0.15 else { continue }
+                cells.insert(grid.key(x: world.x, z: world.z))
+            }
+        }
+        if grid.addScanned(cells) > 0 { overlayDirty = true }
+    }
+
+    /// 最近的紅色區域在哪個方向、多遠
+    private func directionHint(transform T: simd_float4x4) -> String? {
+        let missing = grid.missing
+        guard !missing.isEmpty else { return nil }
+        let p = SIMD2<Float>(T.columns.3.x, T.columns.3.z)
+        var best: SIMD2<Float>?
+        var bestDist = Float.greatestFiniteMagnitude
+        for c in missing {
+            let d = simd_distance(grid.center(of: c), p)
+            if d < bestDist { bestDist = d; best = grid.center(of: c) }
+        }
+        guard let target = best else { return nil }
+        if bestDist < 0.6 { return "紅色區域就在附近，鏡頭對準它" }
+        let dist = String(format: "%.1f m", bestDist)
+        guard let top = Self.phoneTopDirection(T), let right = Self.phoneRightDirection(T) else {
+            return "最近的紅色區域約 \(dist)，請看小地圖"
+        }
+        let dir = simd_normalize(target - p)
+        let f = simd_dot(dir, top), r = simd_dot(dir, right)
+        let name: String
+        if f > 0.87 { name = "前方" }
+        else if f < -0.87 { name = "後方" }
+        else if f >= 0 { name = r > 0 ? "右前方" : "左前方" }
+        else { name = r > 0 ? "右後方" : "左後方" }
+        return "最近的紅色區域：\(name) \(dist)"
     }
 
     private func evaluateAuto(frame: ARFrame, pos: SIMD3<Float>, fwd: SIMD3<Float>) {
@@ -231,7 +364,7 @@ final class ScanSession: NSObject, ObservableObject {
         case .success(let fp):
             let newCells = grid.countNew(fp.corners)
             if newCells < Self.minNewCellsForAuto {
-                hint = grid.missing.isEmpty ? "此處已拍好，往未拍的區域移動" : "請移到紅色區域"
+                hint = directionHint(transform: cam.transform) ?? "此處已拍好，往新的區域移動以擴大範圍"
                 return
             }
             let steady: Bool
@@ -241,7 +374,7 @@ final class ScanSession: NSObject, ObservableObject {
                 steady = false
             }
             if !steady {
-                hint = "請保持手機穩定"
+                hint = "請放慢速度、保持手機平穩"
             } else if !isCapturing && CACurrentMediaTime() - lastCaptureTime > 0.6 {
                 hint = nil
                 capture(manual: false)
