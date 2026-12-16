@@ -5,6 +5,9 @@ on:
     branches: ["main", "claude/**"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -44,6 +47,22 @@ jobs:
           name: FloorScan-ipa
           path: FloorScan.ipa
           retention-days: 30
+
+      - name: Publish to release (no login needed to download)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep 'MARKETING_VERSION' project.yml | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          gh release delete ios-latest --yes --cleanup-tag || true
+          gh release create ios-latest FloorScan.ipa \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "iOS 最新測試版 v${VERSION}" \
+            --notes "下載下方的 FloorScan.ipa，用 Sideloadly 安裝到 iPhone。
+
+          版本：v${VERSION}
+          Commit：${{ github.sha }}"
 
       - name: Upload build log
         if: always()
